@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { createHttpApp, DEFAULT_HTTP_PORT } from './http.js';
-import { DesignStore } from './store.js';
+import { DesignStore, DEFAULT_ASSET_MAX_AGE_MS } from './store.js';
 import { PluginBridge } from './bridge.js';
 
 export { DEFAULT_HTTP_PORT };
@@ -78,13 +78,16 @@ export function startBridgeServer(
   });
 }
 
-export async function isBridgeUp(port = DEFAULT_HTTP_PORT): Promise<boolean> {
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/health`, {
-      signal: AbortSignal.timeout(800),
-    });
-    return res.ok;
-  } catch {
-    return false;
+/** 只有成功监听的进程负责清理共享缓存。 */
+export async function startLocalBridge(
+  port: number,
+  options: StartBridgeOptions & { store?: DesignStore }
+): Promise<BridgeRuntime> {
+  const runtime = await startBridgeServer(port, options.store, undefined, options);
+  const age = Number(process.env.JSDESIGN_MCP_ASSET_MAX_AGE_MS ?? DEFAULT_ASSET_MAX_AGE_MS);
+  const report = runtime.store.pruneAssets(age);
+  if (report.removedFiles || report.removedEntries || report.clearedPaths) {
+    console.error('[jsdesign-mcp] 清理过期切图', report);
   }
+  return runtime;
 }

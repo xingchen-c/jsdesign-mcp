@@ -1,81 +1,61 @@
-# JsDesign → Cursor MCP
+# JsDesign MCP
 
-从[即时设计](https://js.design)按**设计链接**拉取精确节点数据，经本机 MCP 提供给 Cursor 做 design-to-code。AI 基于结构化样式（坐标、布局、色值、字号）改当前项目，需要图片/图标时再按需切图，而不是靠截图猜。
+从[即时设计](https://js.design)读取当前页面，或按链接、节点 id 获取布局、色值、字号等结构化数据。需要图片或图标时再按需切图。可在 Magpie、Cursor 等支持 stdio 的 MCP 客户端中使用。
 
 当前版本：`0.3.0`（MCP 进程名 `jsdesign-mcp`）。
 
 ## 工作方式
 
-插件 UI 环境里 WebSocket 常被拦，因此插件与 **独立 HTTP bridge** 用长轮询通信。Cursor 的 MCP 只走 stdio，**不监听端口**，需要数据时再 HTTP 去 bridge 取。
+**只需要配置 MCP，并在即时设计桌面端打开插件。不用另外启动服务，也不用选中元素。** 两者启动顺序不限，插件会自动连接。
 
-```
-即时设计桌面端插件               本机 HTTP bridge (:3847)              Cursor MCP
-┌──────────────────────┐  HTTP   ┌──────────────────────────┐  HTTP   ┌────────┐
-│ 连接 / 断开           │────────►│ POST /plugin/connect     │◄────────│ stdio  │
-│ 长轮询等任务          │◄────────│ GET  /plugin/wait        │         │ Agent  │
-│ getNodeById + 规范化  │────────►│ POST /plugin/result      │         │ 贴链接 │
-│ 选中图层 JSON 预览    │        │ POST /internal/fetch-node│         └────────┘
-│ 切图字节直传 (fetch)  │────────►│ POST /plugin/asset-bin   │
-└──────────────────────┘        │ POST /internal/export-assets│
-                                 │ GET  /health             │
-                                 └──────────────────────────┘
-```
+- 先看整个页面：`get_current_page` 读取当前页面及一级子节点。
+- 深入某个画板：`get_node_by_url` 可传 `82:2142`、`82-2142` 或 `https://js.design/f/tFH0Pj?p=jku4Hd4Ps7&mode=design&linkelement=82-2142`，也支持 `node-id` / `nodeId`。
+- 需要图片时用 `export_assets` 点名导出。选中图层仅影响插件面板里的 JSON 预览。
 
-1. 独立进程 `npm run bridge`（开发用 `npm start`）监听 `:3847`；Cursor **不会**代启
-2. 即时设计桌面端打开本插件 → 点 **连接**（连的是 bridge，不是 MCP）
-3. 复制带 `linkelement` 的链接发给 AI，例如：  
-   `https://js.design/f/tFH0Pj?p=jku4Hd4Ps7&mode=design&linkelement=82-2142`
-4. AI 调用 `get_node_by_url` → MCP 向 bridge 要节点 → bridge 经长轮询让插件 `getNodeById` → 回传结构 / 样式 / tokens（**不带任何图片字节**）
-5. 需要图片或切图时 AI 再调 `export_assets`，只导出点名的那些节点
-
-关 Cursor 时 MCP 随 stdio 退出。bridge 在插件已断开且约 5 分钟无访问后自行退出（`JSDESIGN_MCP_BRIDGE_IDLE_MS=0` 可关掉空闲退出）。
-
-也可直接传节点 id：`82:2142` 或 `82-2142`。链接里的 `node-id` / `nodeId` 同样可解析。
+第一个 MCP 进程内置 HTTP 长轮询服务，只监听 `127.0.0.1:3847`。其他客户端复用它，共享插件和最近一次读取的缓存。监听进程退出后，其他 MCP 在下次调用或定期检查时接管，插件自动重连。切换时正在执行的任务需重新发起。最后一个 MCP 退出后不留后台服务。
 
 ## 仓库结构
 
 | 路径 | 职责 |
 |------|------|
 | `plugin/` | 即时设计本地插件：连接 bridge、按 id 导出节点、选中预览 |
-| `mcp-server/` | MCP stdio 客户端 + 独立 HTTP bridge（仅绑定 `127.0.0.1`） |
+| `mcp-server/` | stdio MCP 服务，内置本机 HTTP 长轮询 |
 | `docs/` | 早期设计稿与实现计划（部分描述已过时，以本 README 与源码为准） |
 
 `mcp-server/src` 主要模块：
 
 | 文件 | 职责 |
 |------|------|
-| `index.ts` | MCP stdio 入口；只向已运行的 bridge HTTP 取数，不启动它 |
-| `bridge-main.ts` | 独立 bridge 进程（`npm run bridge`） |
+| `index.ts` | MCP stdio 入口、监听与接管 |
+| `local.ts` / `remote.ts` | 本进程执行并写入缓存，或复用已监听的进程 |
+| `bridge-main.ts` | 可选的独立调试入口 |
 | `server.ts` / `http.ts` | Express：`/health`、插件长轮询、内部 fetch / export-assets、`/plugin/asset-bin` 原始字节落盘 |
 | `bridge.ts` | 会话、任务队列（`payload` / `assets` 两类）、超时 |
-| `tools.ts` | 8 个 MCP 工具 |
+| `tools.ts` | 9 个 MCP 工具 |
 | `url.ts` | 解析 js.design 链接 / 裸节点 id |
 | `store.ts` | 内存 + `~/.jsdesign-mcp/` 落盘、按需切图回填、启动时清过期切图 |
 | `assets.ts` | 字节/base64 落盘成文件、资产清单 |
 | `query.ts` | 缓存上的 overview / find / list / tokens |
 | `types.ts` | `DesignPayload` / `DesignNode` |
 
-## 1. 安装并启动 bridge
-
-插件和 MCP 都连 `127.0.0.1:3847`，但只有 **bridge 进程**听这个端口。Cursor 的 MCP 只当 HTTP 客户端，**不会**启动 bridge。
+## 1. 安装
 
 ```bash
 cd ~/mywork/jsdesign-mcp
 npm --prefix mcp-server install --registry https://registry.npmjs.org/
-npm run bridge
 ```
 
-`install` 会编译到 `dist/`，日常使用不用再 `build`。开发调试改用 `npm start`（`tsx watch` 源码）。
+`install` 会编译到 `dist/`。从旧版升级时，在原终端用 Ctrl+C 停掉单独运行的服务，执行 `npm run build`，重启客户端中的 MCP 并重新打开插件。
 
 探活：`curl -s http://127.0.0.1:3847/health` 应返回 `"ok":true,"role":"bridge"`。已连接插件时还会有 `"pluginConnected":true`。
 
-端口：`JSDESIGN_MCP_PORT=3847`。空闲退出：`JSDESIGN_MCP_BRIDGE_IDLE_MS`（默认 `300000`，`0` 为不退出）。要立刻释放端口用 `npm stop`。
+端口：`JSDESIGN_MCP_PORT=3847`，修改时需同步插件里的地址。`JSDESIGN_MCP_BRIDGE_IDLE_MS` 仅用于独立调试进程（默认 `300000`，`0` 为不退出）。
 
 切图缓存：bridge 每次启动会清掉 `~/.jsdesign-mcp/assets/` 里超过 7 天未改动的文件，并把索引与节点上指向它们的 `path` 一并摘掉（保留 `ref`，仍可按 ref 重新取图）。`JSDESIGN_MCP_ASSET_MAX_AGE_MS` 可改保留时长，`0` 为不清理。
 
-## 2. Cursor MCP 配置
+## 2. 配置 MCP 客户端
 
-`~/.cursor/mcp.json`：
+在 Magpie 等客户端选择 stdio，命令填 `node`，参数填 `mcp-server/dist/index.js` 的绝对路径。以 Cursor 的 `~/.cursor/mcp.json` 为例：
 
 ```json
 {
@@ -95,7 +75,7 @@ npm run bridge
 1. 安装 [桌面客户端](https://js.design/download)
 2. **插件 → 开发者 → 导入插件**
 3. 选择 `plugin/manifest.json`（或整个 `plugin/` 目录）
-4. 运行插件 → 点 **连接**（状态点变绿）
+4. 运行插件，等待自动连接（状态点变绿）；手动断开后可点 **连接** 恢复
 5. 保持插件窗口打开；断开或关掉窗口后 MCP 无法拉节点
 
 插件面板还可展开，预览当前选中图层的规范化 JSON（不含 base64），便于核对导出结果。
@@ -105,22 +85,39 @@ npm run bridge
 | Tool | 说明 |
 |------|------|
 | `get_node_by_url` | **主工具**：解析链接 / `linkelement` / 裸 id，向已连接插件拉节点。只拉结构与样式，**不带图片字节** |
+| `get_current_page` | 读取当前页面和一级子节点，用于查看画板分布。要继续展开某个画板，用它的 id 调 `get_node_by_url` |
 | `export_assets` | **按需切图**：`ids`（节点 id）或 `refs`（图片 hash）导出成本机文件并返回路径 |
-| `get_plugin_status` | 插件是否已连接、缓存里有没有数据 |
+| `get_plugin_status` | 连接数、最后轮询时间 `lastPollAt`（毫秒时间戳）、进行中的任务 `pendingJobs` 和缓存状态 |
 | `list_assets` | 列出已落盘的图片 / 切图（本机绝对路径） |
 | `get_selection_overview` | 最近一次拉取的概览（meta、tokens、树摘要，深度 3） |
 | `get_node` | 在缓存里按 id 或 name（部分匹配）查节点，不访问插件 |
 | `list_nodes` | 扁平列出缓存节点的 id / name / type |
 | `get_design_tokens` | 最近一次拉取的颜色 / 字号 / 字体 / 圆角 / 间距 |
 
-`get_node_by_url` 成功后写入缓存。其它查询工具读的是这次缓存，要换节点就再调一次主工具。
+### 分层读取
+
+```text
+get_current_page {"detail":"outline"}                      → 找到目标画板
+get_node_by_url {"url":"82:2142","maxDepth":2}            → 展开画板的前两层
+get_node_by_url {"url":"82:2150","detail":"full"}         → 读取目标区域的完整数据
+```
+
+`maxDepth` 只用于 `get_node_by_url`。根节点深度为 `0`，`1` 读到直接子节点，省略则递归读取，最多 2000 个节点。`childrenOmitted: true` 表示到达深度边界，不能从 `children: []` 推断容器为空。超过节点上限时另有 `overview.meta.truncated: true`。
+
+两个工具都支持 `detail`，只影响返回内容，不改变读取深度：
+
+- `outline`：节点 id、名称、类型、位置尺寸与层级。
+- `compact`（默认）：保留文本、样式和资源引用，省去重复的树摘要、设计变量列表、SVG 源码和资源清单。
+- `full`：保留原来的完整返回结构。依赖 `overview.root`、`overview.tokens` 或 `assets.items` 的调用方请显式指定此模式。
+
+每次成功读取都会替换上一次的缓存，不会合并不同子树。`get_node`、`get_design_tokens` 等只查询本次读取范围内的数据。Bridge 统一写入缓存，批量导出时图片逐张落盘，任务结束后一次更新清单和节点路径。MCP 按版本同步，缓存未变时不再传输整棵树。
 
 ## 5. 按需切图与资源
 
 `get_node_by_url` **不再导出任何字节**（早先整树自动切图会把宿主主线程占死、画布卡住）。资产改由 `export_assets` 按需触发，只导出你点名的节点：
 
 ```
-AI: get_node_by_url        → 结构 / 样式 / tokens，图片只有 image.ref（hash）
+AI: get_node_by_url        → 结构 / 样式，图片只有 image.ref（hash）
 AI: export_assets {ids,refs} → 插件只导这几项 → 字节直传落盘 → 返回本机路径
 ```
 
@@ -172,8 +169,7 @@ npm start
 |------|------|
 | `npm install` | 装依赖；`prepare` 会 `tsc` 到 `dist/` |
 | `npm start` | 开发调试：`tsx watch` 跑 `src/bridge-main.ts`，改文件自动重启 |
-| `npm stop` | 结束占用 3847 的监听进程（含 Cursor 旧版 `detached` 拉起的孤儿 bridge） |
-| `npm run bridge` | 跑打包产物 `dist/bridge-main.js` |
+| `npm run bridge` | 仅独立调试时运行 `dist/bridge-main.js`，日常无需启动 |
 | `npm run build` | 手动 `tsc`（改源码后给 Cursor / `bridge` 用） |
 | `npm run mcp` | 跑 MCP stdio 打包产物（通常由 Cursor 拉起） |
 | `npm test` | 编译后跑 Node 内置 test runner |
@@ -184,11 +180,12 @@ npm start
 
 | 现象 | 处理 |
 |------|------|
-| 插件「连接失败：本机 3847 无服务」 | 先 `npm run bridge`（开发用 `npm start`） |
-| `npm start` 后 Ctrl+C 仍占着 3847 | 旧版 MCP 会 `detached` 拉起孤儿 `bridge-main.js`（PPID=1）。`npm stop`，再 `npm run build` 让 Cursor 加载新 dist |
-| `lsof -iTCP:3847` 看到 `index.js` 而不是 `bridge-main.js` | 旧版把 HTTP 嵌在 MCP 里了，杀掉该进程后 `npm run bridge` |
-| `get_node_by_url` 提示未连接 | 插件点「连接」，保持窗口打开 |
-| 拉取超时（60s） | 确认插件仍连接、当前文件里有该节点 |
+| 插件等待 MCP 服务 | 确认客户端已启用 `jsdesign`。插件会每隔 2 秒重试；手动断开后需点「连接」 |
+| `pluginConnected: true` 但任务仍在 `queued` | 连接不代表已领取任务。检查 `lastPollAt` 是否更新；连续 60 秒不轮询的会话会失效 |
+| `dispatched` | 已下发但未收到插件界面确认；检查插件窗口和版本。旧版插件不会回报进度 |
+| `received` | 插件界面已收到任务，尚未回报结果；检查宿主响应或用 `maxDepth` 缩小读取范围 |
+| `returning` | 已开始回传，检查插件面板的回传错误提示 |
+| `HOST_NODE_LOOKUP_FAILED` | 即时设计宿主查找节点时抛错，查看提示里的目标 id 和原始原因 |
 | `export_assets` 提示未连接 / 超时（120s） | 插件保持打开并已连接；单次要的项少一点（上限 20 项） |
 | `export_assets` 返回 `skipped: 导出为空` | 该节点没有可导出的图片或切图（例如纯文本、纯色块），或大节点降采样后导出失败 |
 | `export_assets` 走不了直传 | 宿主版本没有 `jsDesign.fetch` 时会自动回退 base64 通道，结果一致但慢一些；看插件返回项的 `data`/`path` 可判断走了哪条 |

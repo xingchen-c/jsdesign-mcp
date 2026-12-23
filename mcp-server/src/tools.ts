@@ -6,8 +6,9 @@ import {
   findNode,
   flattenTokens,
   listNodes,
+  outline,
 } from './query.js';
-import { parseJsDesignUrl } from './url.js';
+import { parseJsDesignUrl, type JsDesignLink } from './url.js';
 
 export type ToolDefinition = {
   name: string;
@@ -16,8 +17,17 @@ export type ToolDefinition = {
 };
 
 export type ToolContext = {
-  store: DesignStore;
-  bridge: PluginBridge;
+  store: Pick<DesignStore, 'get' | 'getAssets' | 'getAssetsDir' | 'findAssetByKey'>;
+  bridge: Pick<PluginBridge, 'fetchNode' | 'fetchAssets' | 'pluginConnected' | 'connectionCount'>;
+};
+
+export const CURRENT_PAGE_NODE_ID = '__current_page__';
+
+const detailSchema = {
+  type: 'string',
+  enum: ['outline', 'compact', 'full'],
+  default: 'compact',
+  description: 'outline 仅看层级与位置尺寸；compact 保留样式、文本与资源引用；full 另含完整概览和资源清单。只影响返回格式，不改变读取深度。',
 };
 
 function textResult(text: string) {
@@ -28,7 +38,7 @@ export const toolDefinitions: ToolDefinition[] = [
   {
     name: 'get_node_by_url',
     description:
-      '从用户粘贴的即时设计链接拉取节点设计数据。链接需含 linkelement（如 https://js.design/f/xxx?p=yyy&linkelement=82-2142）。要求即时设计插件已点击「连接」。也可直接传节点 id（82:2142 或 82-2142）。',
+      '从即时设计插件读取指定节点，无需选中。可直接传节点 id（82:2142 或 82-2142），或带 linkelement 的链接（如 https://js.design/f/xxx?p=yyy&linkelement=82-2142）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -37,13 +47,25 @@ export const toolDefinitions: ToolDefinition[] = [
           description:
             '即时设计链接或节点 id。例：https://js.design/f/tFH0Pj?p=jku4Hd4Ps7&mode=design&linkelement=82-2142',
         },
+        maxDepth: {
+          type: 'integer',
+          minimum: 0,
+          description: '根为 0，1 仅读到直接子节点，省略则递归读取（最多 2000 个节点）。childrenOmitted=true 的容器可用其 id 继续读取。',
+        },
+        detail: detailSchema,
       },
       required: ['url'],
     },
   },
   {
+    name: 'get_current_page',
+    description:
+      '读取即时设计当前页面及一级子节点，无需选中元素或提供链接。保持桌面端插件打开；需要深入时用 get_node_by_url 传节点 id。',
+    inputSchema: { type: 'object', properties: { detail: detailSchema }, required: [] },
+  },
+  {
     name: 'get_plugin_status',
-    description: '查看即时设计插件是否已连接到本地 bridge。',
+    description: '查看即时设计插件连接、最近一次轮询时间、进行中的任务阶段与缓存状态。',
     inputSchema: { type: 'object', properties: {}, required: [] },
   },
   {
@@ -103,10 +125,31 @@ export const toolDefinitions: ToolDefinition[] = [
   },
 ];
 
+function designResult(payload: DesignPayload, detail: string, link: JsDesignLink | null) {
+  const source = link ? { link } : { source: 'current-page' };
+  const { assets = [], assetsDir, ...meta } = payload.meta;
+  if (detail === 'full') {
+    return textResult(JSON.stringify({
+      ...source,
+      overview: buildOverview(payload),
+      assets: { dir: assetsDir, count: assets.length, items: assets },
+      root: payload.root,
+    }));
+  }
+  return textResult(JSON.stringify({
+    ...source,
+    overview: { meta, assetCount: assets.length },
+    root: detail === 'outline' ? outline(payload.root) : payload.root,
+  }, (key, value) => {
+    if (key === 'svg' || (key === 'visible' && value === true)) return undefined;
+    return value;
+  }));
+}
+
 function needCache(payload: DesignPayload | null) {
   if (payload) return null;
   return textResult(
-    '暂无缓存设计数据。请先让用户粘贴含 linkelement 的即时设计链接，并调用 get_node_by_url（插件需已连接）。'
+    '暂无缓存设计数据。请先调用 get_current_page 读取当前页面，或用 get_node_by_url 读取指定节点。'
   );
 }
 
@@ -132,46 +175,39 @@ export async function handleToolCall(
         )
       );
 
+    case 'get_current_page':
     case 'get_node_by_url': {
+      const { detail = detailSchema.default } = args;
+      if (typeof detail !== 'string' || !detailSchema.enum.includes(detail)) {
+        return textResult('detail 必须是 outline、compact 或 full。');
+      }
+      const currentPage = name === 'get_current_page';
+      const maxDepth = currentPage ? 1 : args.maxDepth;
+      if (
+        maxDepth !== undefined &&
+        (typeof maxDepth !== 'number' || !Number.isSafeInteger(maxDepth) || maxDepth < 0)
+      ) {
+        return textResult('maxDepth 必须是非负整数，根节点深度为 0。');
+      }
       const url = typeof args.url === 'string' ? args.url : '';
-      const parsed = parseJsDesignUrl(url);
-      if (!parsed) {
+      const link = currentPage ? null : parseJsDesignUrl(url);
+      if (!currentPage && !link) {
         return textResult(
           '无法解析链接。请提供含 linkelement 的即时设计 URL，例如：https://js.design/f/xxx?p=yyy&mode=design&linkelement=82-2142'
         );
       }
       try {
-        const result = await ctx.bridge.fetchNode(parsed.nodeId, {
-          fileKey: parsed.fileKey,
-          pageId: parsed.pageId,
-          url: parsed.url,
+        const result = await ctx.bridge.fetchNode(link?.nodeId ?? CURRENT_PAGE_NODE_ID, {
+          fileKey: link?.fileKey,
+          pageId: link?.pageId,
+          url: link?.url ?? 'current-page',
+          maxDepth,
         });
-        // Enrich meta from URL
-        result.meta = {
-          ...result.meta,
-          fileName: result.meta.fileName || parsed.fileKey,
-        };
-        ctx.store.set(result);
-        const stored = ctx.store.get()!;
-        return textResult(
-          JSON.stringify(
-            {
-              link: parsed,
-              overview: buildOverview(stored),
-              assets: {
-                dir: ctx.store.getAssetsDir(),
-                count: ctx.store.getAssets().length,
-                items: ctx.store.getAssets(),
-              },
-              root: stored.root,
-            },
-            null,
-            2
-          )
-        );
+        if (!result.meta.fileName && link?.fileKey) result.meta.fileName = link.fileKey;
+        return designResult(result, detail, link);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        return textResult(message);
+        return { ...textResult(message), isError: true };
       }
     }
 
@@ -213,13 +249,14 @@ export async function handleToolCall(
           nodeIds: ids,
           refs: missingRefs,
         });
-        const items = [...cached, ...fetched];
+        const items = [...cached, ...fetched.items];
         return textResult(
           JSON.stringify(
             {
               assetsDir: ctx.store.getAssetsDir(),
               count: items.length,
               assets: items,
+              skipped: fetched.skipped,
               cached: false,
             },
             null,
@@ -228,26 +265,26 @@ export async function handleToolCall(
         );
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        return textResult(message);
+        return { ...textResult(message), isError: true };
       }
     }
 
     case 'get_selection_overview': {
       const miss = needCache(payload);
       if (miss) return miss;
-      return textResult(JSON.stringify(buildOverview(payload!), null, 2));
+      return textResult(JSON.stringify(buildOverview(payload!)));
     }
 
     case 'get_design_tokens': {
       const miss = needCache(payload);
       if (miss) return miss;
-      return textResult(JSON.stringify(flattenTokens(payload!), null, 2));
+      return textResult(JSON.stringify(flattenTokens(payload!)));
     }
 
     case 'list_nodes': {
       const miss = needCache(payload);
       if (miss) return miss;
-      return textResult(JSON.stringify(listNodes(payload!), null, 2));
+      return textResult(JSON.stringify(listNodes(payload!)));
     }
 
     case 'list_assets': {
@@ -280,7 +317,7 @@ export async function handleToolCall(
           `未找到节点：id=${id ?? ''} name=${nodeName ?? ''}`
         );
       }
-      return textResult(JSON.stringify(node, null, 2));
+      return textResult(JSON.stringify(node));
     }
 
     default:

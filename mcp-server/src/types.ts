@@ -58,6 +58,11 @@ export type AssetBinary = {
   height?: number;
 };
 
+export type AssetExportResult = {
+  items: AssetManifestItem[];
+  skipped: { key: string; reason: string }[];
+};
+
 export type AssetManifestItem = {
   /** 节点 id；纯图片 hash 请求（refs）没有节点时为 undefined */
   nodeId?: string;
@@ -127,7 +132,8 @@ export type DesignNode = {
   preview?: AssetBinary;
   /** 矢量/图标 SVG 源码（与 slice 的 svg 文件对应） */
   svg?: string;
-  component?: DesignComponentInfo;
+  /** 已达到读取深度，children 为空不代表容器没有内容。 */
+  childrenOmitted?: boolean;
   children: DesignNode[];
 };
 
@@ -145,6 +151,8 @@ export type DesignPayload = {
     pageName?: string;
     exportedAt: string;
     truncated?: boolean;
+    /** Export depth limit; root is depth 0. Undefined means full recursion. */
+    maxDepth?: number;
     /** 切图落盘目录 */
     assetsDir?: string;
     /** 本次拉取落盘的资源清单 */

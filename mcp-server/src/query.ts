@@ -4,7 +4,8 @@ export type NodeSummary = {
   id: string;
   name: string;
   type: string;
-  childCount: number;
+  childCount?: number;
+  childrenOmitted?: boolean;
   children?: NodeSummary[];
 };
 
@@ -21,7 +22,7 @@ function summarize(node: DesignNode, depth = 0, maxDepth = 3): NodeSummary {
     id: node.id,
     name: node.name,
     type: node.type,
-    childCount: node.children.length,
+    ...(node.childrenOmitted ? { childrenOmitted: true } : { childCount: node.children.length }),
   };
   if (depth < maxDepth && node.children.length > 0) {
     summary.children = node.children.map((c) =>
@@ -29,6 +30,16 @@ function summarize(node: DesignNode, depth = 0, maxDepth = 3): NodeSummary {
     );
   }
   return summary;
+}
+
+export function outline(node: DesignNode): DesignNode {
+  const { id, name, type, box, visible, childrenOmitted, children } = node;
+  return {
+    id, name, type, box,
+    visible: visible === false ? false : undefined,
+    childrenOmitted,
+    children: children.map(outline),
+  };
 }
 
 export function buildOverview(payload: DesignPayload): Overview {

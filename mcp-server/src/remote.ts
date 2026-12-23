@@ -1,7 +1,7 @@
-import type { AssetManifestItem, DesignPayload } from './types.js';
+import type { AssetExportResult, AssetManifestItem } from './types.js';
 import { isDesignPayload } from './types.js';
 import type { DesignStore } from './store.js';
-import type { PluginBridge } from './bridge.js';
+import type { ToolContext } from './tools.js';
 import { DEFAULT_HTTP_PORT } from './http.js';
 
 export function bridgeBase(port = DEFAULT_HTTP_PORT): string {
@@ -9,46 +9,51 @@ export function bridgeBase(port = DEFAULT_HTTP_PORT): string {
 }
 
 export async function fetchHealth(port = DEFAULT_HTTP_PORT) {
-  const res = await fetch(`${bridgeBase(port)}/health`);
+  const res = await fetch(`${bridgeBase(port)}/health`, { signal: AbortSignal.timeout(1500) });
   if (!res.ok) throw new Error(`health HTTP ${res.status}`);
-  return (await res.json()) as {
+  const health = (await res.json()) as {
     ok: boolean;
     role?: string;
     pluginConnected: boolean;
     connectionCount: number;
     hasData: boolean;
     rootName: string | null;
+    lastPollAt?: number | null;
+    pendingJobs?: unknown[];
   };
+  if (!health.ok || health.role !== 'bridge' || typeof health.pluginConnected !== 'boolean') {
+    throw new Error('不是即时设计桥接服务');
+  }
+  return health;
 }
 
-export async function fetchLatest(
-  port = DEFAULT_HTTP_PORT
-): Promise<DesignPayload | null> {
+export async function syncLatest(port: number, store: DesignStore): Promise<void> {
   try {
-    const res = await fetch(`${bridgeBase(port)}/internal/latest`);
-    if (!res.ok) return null;
-    const body = (await res.json()) as { payload?: unknown };
-    return isDesignPayload(body.payload) ? body.payload : null;
+    const res = await fetch(`${bridgeBase(port)}/internal/latest?version=${store.version}`);
+    if (res.status === 204) return;
+    const body = (await res.json()) as {
+      version: string;
+      payload?: unknown;
+      assets?: AssetManifestItem[];
+    };
+    if (res.ok && isDesignPayload(body.payload)) {
+      store.loadSnapshot(body.payload, body.version);
+    } else if (res.status === 404 && body.version) {
+      store.loadSnapshot(null, body.version, body.assets);
+    }
   } catch {
-    return null;
+    // Bridge 离线时沿用最近一次快照。
   }
 }
 
 export function createRemoteToolContext(
   port: number,
   localStore: DesignStore
-): { store: DesignStore; bridge: PluginBridge } {
-  const bridge = {
-    get pluginConnected() {
-      return false; // refreshed via health in get_plugin_status path
-    },
-    get connectionCount() {
-      return 0;
-    },
-    async fetchNode(
-      nodeId: string,
-      meta?: { fileKey?: string; pageId?: string; url?: string }
-    ) {
+): ToolContext {
+  const bridge: ToolContext['bridge'] = {
+    pluginConnected: false,
+    connectionCount: 0,
+    async fetchNode(nodeId, meta) {
       const res = await fetch(`${bridgeBase(port)}/internal/fetch-node`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -56,16 +61,17 @@ export function createRemoteToolContext(
       });
       const body = (await res.json()) as {
         ok?: boolean;
+        version: string;
         payload?: unknown;
         error?: string;
       };
       if (!res.ok || !body.ok || !isDesignPayload(body.payload)) {
         throw new Error(body.error || `bridge error HTTP ${res.status}`);
       }
-      localStore.set(body.payload);
+      localStore.loadSnapshot(body.payload, body.version);
       return body.payload;
     },
-    /** 按需切图：bridge 负责落盘与回填节点路径，这里把结果同步进本进程的 store */
+    /** 按需切图由监听端落盘，下一次缓存查询再同步快照。 */
     async fetchAssets(req: { nodeIds?: string[]; refs?: string[] }) {
       const res = await fetch(`${bridgeBase(port)}/internal/export-assets`, {
         method: 'POST',
@@ -75,22 +81,16 @@ export function createRemoteToolContext(
           refs: req.refs || [],
         }),
       });
-      const body = (await res.json()) as {
+      const body = (await res.json()) as Partial<AssetExportResult> & {
         ok?: boolean;
-        items?: AssetManifestItem[];
         error?: string;
       };
       if (!res.ok || !body.ok) {
         throw new Error(body.error || `bridge error HTTP ${res.status}`);
       }
-      const items = Array.isArray(body.items) ? body.items : [];
-      for (const item of items) {
-        localStore.attachAsset(item);
-      }
-      return items;
+      return { items: body.items ?? [], skipped: body.skipped ?? [] };
     },
-  } as PluginBridge;
+  };
 
-  // localStore 本身就是完整 DesignStore（含 attachAsset / findAssetByKey），工具直接用
   return { store: localStore, bridge };
 }

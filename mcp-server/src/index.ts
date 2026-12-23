@@ -5,34 +5,50 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { DesignStore } from './store.js';
-import { handleToolCall, toolDefinitions } from './tools.js';
-import { isBridgeUp, DEFAULT_HTTP_PORT } from './server.js';
+import { handleToolCall, toolDefinitions, type ToolContext } from './tools.js';
+import { startLocalBridge, DEFAULT_HTTP_PORT } from './server.js';
+import { createLocalToolContext } from './local.js';
 import {
+  bridgeBase,
   createRemoteToolContext,
   fetchHealth,
-  fetchLatest,
+  syncLatest,
 } from './remote.js';
 
 const port = Number(process.env.JSDESIGN_MCP_PORT || DEFAULT_HTTP_PORT);
-const store = new DesignStore();
+let local: ToolContext | undefined;
+let remoteStore: DesignStore | undefined;
+let checking: ReturnType<typeof joinOrHost> | undefined;
 
-async function logBridgeStatus(): Promise<void> {
-  if (await isBridgeUp(port)) {
-    console.error(`[jsdesign-mcp] using bridge http://127.0.0.1:${port}`);
-    return;
+async function joinOrHost() {
+  if (remoteStore) {
+    try {
+      return await fetchHealth(port);
+    } catch {
+      // 原监听进程退出时，由仍在运行的 MCP 竞争接管端口。
+    }
   }
-  console.error(
-    '[jsdesign-mcp] WARNING: bridge not up; run: npm start 或 npm run bridge'
-  );
+  const store = new DesignStore();
+  try {
+    const { bridge } = await startLocalBridge(port, { store });
+    local = createLocalToolContext(store, bridge);
+    remoteStore = undefined;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err;
+    try {
+      const health = await fetchHealth(port);
+      remoteStore ??= store;
+      return health;
+    } catch {
+      throw new Error(`本机端口 ${port} 已被占用，未检测到可复用的即时设计服务。`);
+    }
+  }
 }
 
-function startBridgeHeartbeat(): void {
-  const tick = () => {
-    fetchHealth(port).catch(() => {});
-  };
-  tick();
-  const timer = setInterval(tick, 20_000);
-  timer.unref();
+function checkListener() {
+  if (local) return Promise.resolve();
+  checking ??= joinOrHost().finally(() => { checking = undefined; });
+  return checking;
 }
 
 async function startMcp(): Promise<void> {
@@ -49,74 +65,46 @@ async function startMcp(): Promise<void> {
     const name = request.params.name;
     const args = (request.params.arguments || {}) as Record<string, unknown>;
 
-    if (name !== 'get_node_by_url' && name !== 'get_plugin_status') {
-      const latest = await fetchLatest(port);
-      if (latest) store.set(latest);
-    }
-
-    if (name === 'get_plugin_status') {
-      try {
-        const health = await fetchHealth(port);
-        const latest = await fetchLatest(port);
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify(
-                {
-                  pluginConnected: health.pluginConnected,
-                  connectionCount: health.connectionCount,
-                  hasCachedData: latest !== null,
-                  cachedRoot: latest?.root.name ?? health.rootName,
-                  bridge: `http://127.0.0.1:${port}`,
-                },
-                null,
-                2
-              ),
-            },
-          ],
-        };
-      } catch {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify(
-                {
-                  pluginConnected: false,
-                  error: 'bridge unreachable; run npm run bridge',
-                  bridge: `http://127.0.0.1:${port}`,
-                },
-                null,
-                2
-              ),
-            },
-          ],
-        };
-      }
-    }
-
-    const ctx = createRemoteToolContext(port, store);
     try {
-      const health = await fetchHealth(port);
-      Object.defineProperty(ctx.bridge, 'pluginConnected', {
-        get: () => health.pluginConnected,
-      });
-      Object.defineProperty(ctx.bridge, 'connectionCount', {
-        get: () => health.connectionCount,
-      });
-    } catch {
-      // leave defaults
+      const shared = await checkListener();
+      if (name === 'get_plugin_status') {
+        const health = shared ?? await fetchHealth(port);
+        const text = JSON.stringify({
+          pluginConnected: health.pluginConnected,
+          connectionCount: health.connectionCount,
+          hasCachedData: health.hasData,
+          cachedRoot: health.rootName,
+          lastPollAt: health.lastPollAt,
+          pendingJobs: health.pendingJobs,
+          bridge: bridgeBase(port),
+        }, null, 2);
+        return { content: [{ type: 'text' as const, text }] };
+      }
+      if (local) return handleToolCall(name, args, local);
+      const store = remoteStore!;
+      if (name !== 'get_node_by_url' && name !== 'get_current_page') {
+        await syncLatest(port, store);
+      }
+      return handleToolCall(name, args, createRemoteToolContext(port, store));
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      return { isError: true, content: [{ type: 'text' as const, text }] };
     }
-
-    return handleToolCall(name, args, ctx);
   });
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  startBridgeHeartbeat();
-  console.error('[jsdesign-mcp] MCP stdio connected (HTTP client → bridge)');
+  if (!local) {
+    const timer = setInterval(() => {
+      checkListener().then(() => {
+        if (local) clearInterval(timer);
+      }).catch((err) => console.error('[jsdesign-mcp]', err.message));
+    }, 5000);
+    timer.unref();
+  }
 }
 
-await logBridgeStatus();
+// 长轮询会让事件循环保持活跃，stdio 断开时不能留下占用端口的进程。
+process.stdin.once('end', () => process.exit(0));
+await checkListener();
 await startMcp();

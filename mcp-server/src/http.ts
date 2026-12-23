@@ -1,9 +1,10 @@
 import fs from 'node:fs';
-import express from 'express';
+import express, { type Express } from 'express';
 import cors from 'cors';
 import type { DesignStore } from './store.js';
 import type { PluginBridge } from './bridge.js';
-import type { AssetBinary, AssetManifestItem, AssetWriteMeta } from './types.js';
+import { createLocalToolContext } from './local.js';
+import type { AssetBinary, AssetExportResult, AssetManifestItem, AssetWriteMeta } from './types.js';
 import { isDesignPayload } from './types.js';
 import { writeAssetBytes, writeAssetFromBase64 } from './assets.js';
 
@@ -14,8 +15,9 @@ const ASSET_KINDS: Array<AssetBinary['kind']> = [
   'preview',
 ];
 
-export function createHttpApp(store: DesignStore, bridge: PluginBridge) {
+export function createHttpApp(store: DesignStore, bridge: PluginBridge): Express {
   const app = express();
+  const local = createLocalToolContext(store, bridge);
   app.use(cors());
   // 插件回传切图 base64 可能较大（仅兜底路径会走 JSON），落盘前需足够 body 上限
   app.use(express.json({ limit: '50mb' }));
@@ -48,6 +50,8 @@ export function createHttpApp(store: DesignStore, bridge: PluginBridge) {
       role: 'bridge',
       pluginConnected: bridge.pluginConnected,
       connectionCount: bridge.connectionCount,
+      lastPollAt: bridge.lastPollAt,
+      pendingJobs: bridge.pendingJobs,
       hasData: data !== null,
       exportedAt: data?.meta.exportedAt ?? null,
       pageName: data?.meta.pageName ?? null,
@@ -74,13 +78,28 @@ export function createHttpApp(store: DesignStore, bridge: PluginBridge) {
       res.status(401).json({ ok: false, error: 'not connected' });
       return;
     }
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once('close', cancel);
     try {
-      const job = await bridge.waitForJob(sessionId, 25000);
-      res.json({ ok: true, job });
+      const job = await bridge.waitForJob(sessionId, 25000, controller.signal);
+      if (!res.destroyed) res.json({ ok: true, job });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      res.status(400).json({ ok: false, error: message });
+      if (!res.destroyed) res.status(400).json({ ok: false, error: message });
+    } finally {
+      res.removeListener('close', cancel);
     }
+  });
+
+  app.post('/plugin/progress', (req, res) => {
+    const { requestId, stage } = req.body || {};
+    if (typeof requestId !== 'string' || !requestId || (stage !== 'received' && stage !== 'returning')) {
+      res.status(400).json({ ok: false, error: 'requestId and stage (received or returning) required' });
+      return;
+    }
+    const accepted = bridge.reportProgress(requestId, stage);
+    res.json({ ok: true, accepted });
   });
 
   /**
@@ -122,10 +141,11 @@ export function createHttpApp(store: DesignStore, bridge: PluginBridge) {
         return;
       }
 
-      const attached = store.attachAsset(item) || item;
       const requestId = queryString(req, 'requestId');
-      if (requestId) bridge.addAssetResult(requestId, attached);
-      res.json({ ok: true, item: attached });
+      if (!requestId || !bridge.addAssetResult(requestId, item)) {
+        store.attachAsset(item);
+      }
+      res.json({ ok: true, item });
     }
   );
 
@@ -189,12 +209,16 @@ export function createHttpApp(store: DesignStore, bridge: PluginBridge) {
 
       const carried: AssetManifestItem & { svg?: string } = { ...item };
       if (typeof entry.svg === 'string') carried.svg = entry.svg;
-      const attached = store.attachAsset(carried) || carried;
-      items.push(attached);
-      bridge.addAssetResult(requestId, attached);
+      if (bridge.addAssetResult(requestId, carried)) items.push(carried);
     }
 
-    const accepted = bridge.completeAssets(requestId, { ok: true });
+    const skipped: AssetExportResult['skipped'] = [];
+    for (const entry of Array.isArray(req.body.skipped) ? req.body.skipped : []) {
+      if (entry && typeof entry.key === 'string' && typeof entry.reason === 'string') {
+        skipped.push({ key: entry.key, reason: entry.reason });
+      }
+    }
+    const accepted = bridge.completeAssets(requestId, { ok: true, skipped });
     res.json({ ok: accepted, items });
   });
 
@@ -221,9 +245,8 @@ export function createHttpApp(store: DesignStore, bridge: PluginBridge) {
       return;
     }
     try {
-      const payload = await bridge.fetchNode(nodeId, req.body?.meta || {});
-      store.set(payload);
-      res.json({ ok: true, payload });
+      const payload = await local.bridge.fetchNode(nodeId, req.body?.meta || {});
+      res.json({ ok: true, payload, version: store.version });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(503).json({ ok: false, error: message });
@@ -243,21 +266,26 @@ export function createHttpApp(store: DesignStore, bridge: PluginBridge) {
       return;
     }
     try {
-      const items = await bridge.fetchAssets({ nodeIds, refs });
-      res.json({ ok: true, assetsDir: store.getAssetsDir(), items });
+      const { items, skipped } = await local.bridge.fetchAssets({ nodeIds, refs });
+      res.json({ ok: true, assetsDir: store.getAssetsDir(), items, skipped });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(503).json({ ok: false, error: message });
     }
   });
 
-  app.get('/internal/latest', (_req, res) => {
-    const data = store.get();
-    if (!data) {
-      res.status(404).json({ ok: false, error: 'no cached data' });
+  app.get('/internal/latest', (req, res) => {
+    const version = store.version;
+    if (req.query.version === version) {
+      res.status(204).end();
       return;
     }
-    res.json({ ok: true, payload: data });
+    const data = store.get();
+    if (!data) {
+      res.status(404).json({ ok: false, error: 'no cached data', version, assets: store.getAssets() });
+      return;
+    }
+    res.json({ ok: true, payload: data, version });
   });
 
   return app;

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import type {
@@ -44,6 +45,7 @@ function fileExists(filePath: string | undefined): boolean {
 }
 
 export class DesignStore {
+  version: string = randomUUID();
   private payload: DesignPayload | null = null;
   private assets: AssetManifestItem[] = [];
   private readonly dir: string;
@@ -73,6 +75,13 @@ export class DesignStore {
     return this.assetsDir;
   }
 
+  /** MCP 只接收 Bridge 已处理过的快照，不重新解析资源或写盘。 */
+  loadSnapshot(payload: DesignPayload | null, version: string, assets?: AssetManifestItem[]): void {
+    this.payload = payload;
+    this.assets = payload?.meta.assets ?? assets ?? [];
+    this.version = version;
+  }
+
   set(payload: DesignPayload): void {
     const { payload: cleaned, assets } = materializePayloadAssets(
       payload,
@@ -90,6 +99,16 @@ export class DesignStore {
   attachAsset(
     item: AssetManifestItem & { svg?: string }
   ): AssetManifestItem | undefined {
+    return this.attachAssets([item])[0];
+  }
+
+  attachAssets(items: AssetManifestItem[]): AssetManifestItem[] {
+    const attached = items.map((item) => this.applyAsset(item));
+    this.persist();
+    return attached;
+  }
+
+  private applyAsset(item: AssetManifestItem & { svg?: string }): AssetManifestItem {
     // 没有结构缓存时（例如只按 refs 要图）也照样登记清单，文件本身已经落盘
     const field = item.field;
     const target = this.payload
@@ -134,7 +153,6 @@ export class DesignStore {
       ref: item.ref,
     });
     this.assets = deduped;
-    this.persist();
     return this.assets[this.assets.length - 1];
   }
 
@@ -224,6 +242,7 @@ export class DesignStore {
   }
 
   private persist(): void {
+    this.version = randomUUID();
     if (this.payload) {
       this.payload.meta = {
         ...this.payload.meta,

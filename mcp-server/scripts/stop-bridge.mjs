@@ -19,9 +19,13 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const first = listenPids();
+// 端口也可能属于正在提供 stdio 服务的 MCP，只停止独立调试进程。
+const first = listenPids().filter((pid) => {
+  const command = execFileSync('ps', ['-p', pid, '-o', 'args='], { encoding: 'utf8' });
+  return /[\\/]bridge-main\.(?:js|ts)(?:\s|$)/.test(command);
+});
 if (first.length === 0) {
-  console.error(`[jsdesign-mcp] nothing listening on ${port}`);
+  console.error(`[jsdesign-mcp] no standalone bridge found on ${port}`);
   process.exit(0);
 }
 
@@ -30,17 +34,18 @@ for (const pid of first) {
   console.error(`[jsdesign-mcp] sent SIGTERM to pid ${pid} on port ${port}`);
 }
 
+const remaining = () => listenPids().filter((pid) => first.includes(pid));
 const deadline = Date.now() + 1500;
-while (Date.now() < deadline && listenPids().length > 0) {
+while (Date.now() < deadline && remaining().length > 0) {
   await sleep(50);
 }
 
-for (const pid of listenPids()) {
+for (const pid of remaining()) {
   process.kill(Number(pid), 'SIGKILL');
   console.error(`[jsdesign-mcp] sent SIGKILL to pid ${pid} on port ${port}`);
 }
 
-if (listenPids().length > 0) {
+if (remaining().length > 0) {
   console.error(`[jsdesign-mcp] port ${port} still in use`);
   process.exit(1);
 }
