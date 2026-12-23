@@ -153,7 +153,7 @@
   </div>
 
   <div class="panel">
-    <p class="sub">连接本地 bridge；选中图层显示 JSON</p>
+    <p class="sub">自动连接本机 MCP 服务；下方仅预览当前选中图层，未选中也可执行任务。</p>
 
     <div class="actions">
       <button id="refresh">刷新选中</button>
@@ -171,6 +171,11 @@
     var BASE = 'http://127.0.0.1:3847';
     var sessionId = null;
     var polling = false;
+    var connecting = false;
+    var autoReconnect = true;
+    var connectionVersion = 0;
+    var retryTimer = null;
+    var cancelRequest = null;
     var latestJson = '';
     var expanded = false;
 
@@ -200,8 +205,8 @@
       dot.className = 'dot ' + (on ? 'on' : 'off');
       statusText.textContent = text;
       statusText.title = text;
-      connectBtn.disabled = on;
-      disconnectBtn.disabled = !on;
+      connectBtn.disabled = on || connecting;
+      disconnectBtn.disabled = !autoReconnect;
     }
 
     function showToast(text) {
@@ -211,6 +216,82 @@
           if (toastEl.textContent === text) toastEl.textContent = '';
         }, 2500);
       }
+    }
+
+    function failResultRelay(requestId, reason, err) {
+      var tag = requestId ? ' requestId=' + requestId : '';
+      try {
+        console.error('[plugin] result relay failed:', reason + tag, err || '');
+      } catch (e) {}
+      try {
+        showToast(reason + tag);
+      } catch (e) {}
+    }
+
+    function reportProgress(requestId, stage) {
+      Promise.resolve().then(function () {
+        return fetch(BASE + '/plugin/progress', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ requestId: requestId, stage: stage }),
+        });
+      }).catch(function () {});
+    }
+
+    // 把 fetch-node-result / export-assets-result 回传给 bridge 的 /plugin/result。
+    // 成功静默；HTTP/网络/JSON/未匹配/序列化失败都给出可见诊断，且不抛未捕获异常。
+    function reportResult(msg) {
+      var requestId = msg && msg.requestId != null ? String(msg.requestId) : '';
+      var body;
+      try {
+        body = JSON.stringify(msg);
+      } catch (err) {
+        failResultRelay(requestId, '结果序列化失败', err);
+        return;
+      }
+
+      reportProgress(requestId, 'returning');
+      return Promise.resolve().then(function () {
+        return fetch(BASE + '/plugin/result', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: body,
+        });
+      })
+        .then(function (res) {
+          if (!res.ok) {
+            var httpErr = new Error('HTTP ' + res.status);
+            httpErr.stage = 'http';
+            throw httpErr;
+          }
+          return res.json().catch(function (err) {
+            var parseErr = new Error('响应不是合法 JSON');
+            parseErr.stage = 'parse';
+            parseErr.cause = err;
+            throw parseErr;
+          });
+        })
+        .then(function (result) {
+          if (!result || result.ok !== true) {
+            var missErr = new Error('结果已过期或未匹配');
+            missErr.stage = 'unmatched';
+            throw missErr;
+          }
+        })
+        .catch(function (err) {
+          var stage = err && err.stage;
+          var reason;
+          if (stage === 'http') {
+            reason = '结果回传失败 ' + err.message;
+          } else if (stage === 'parse') {
+            reason = '结果回传失败（响应不是合法 JSON）';
+          } else if (stage === 'unmatched') {
+            reason = '结果已过期或未匹配';
+          } else {
+            reason = '结果回传失败（' + (err && err.message ? err.message : String(err)) + '）';
+          }
+          failResultRelay(requestId, reason, err);
+        });
     }
 
     function renderPreview(msg) {
@@ -234,19 +315,78 @@
       jsonView.textContent = latestJson;
     }
 
-    function pollLoop() {
-      if (!polling || !sessionId) return;
-      fetch(BASE + '/plugin/wait?sessionId=' + encodeURIComponent(sessionId))
-        .then(function (res) {
-          if (res.status === 401) {
-            throw new Error('会话失效，请重新连接');
+    // 超时同时覆盖响应体读取；旧宿主没有 AbortController 时也能结束等待。
+    function requestJson(url, init, timeoutMs) {
+      return new Promise(function (resolve, reject) {
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        var settled = false;
+        var timer;
+        function finish(err, body) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (cancelRequest === cancel) cancelRequest = null;
+          if (err) reject(err);
+          else resolve(body);
+        }
+        function cancel() {
+          finish(new Error('请求已取消'));
+          if (controller) controller.abort();
+        }
+        cancelRequest = cancel;
+        timer = setTimeout(function () {
+          finish(new Error('请求超时'));
+          if (controller) controller.abort();
+        }, timeoutMs);
+        init = init || {};
+        if (controller) init.signal = controller.signal;
+        Promise.resolve().then(function () {
+          if (settled) return;
+          return fetch(url, init);
+        }).then(function (res) {
+          if (settled) return;
+          if (!res.ok) {
+            throw new Error(res.status === 401 ? '会话失效' : 'HTTP ' + res.status);
           }
           return res.json();
-        })
+        }).then(function (body) {
+          finish(null, body);
+        }).catch(function (err) {
+          finish(err);
+        });
+      });
+    }
+
+    function resetConnection() {
+      connectionVersion += 1;
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      retryTimer = null;
+      if (cancelRequest) cancelRequest();
+      polling = false;
+      connecting = false;
+      sessionId = null;
+    }
+
+    function retryConnection(err, version) {
+      if (version !== connectionVersion || !autoReconnect) return;
+      resetConnection();
+      var nextVersion = connectionVersion;
+      setStatus(false, '等待 MCP 服务，2 秒后自动重连：' + (err && err.message ? err.message : err));
+      retryTimer = setTimeout(function () {
+        if (nextVersion !== connectionVersion || !autoReconnect) return;
+        retryTimer = null;
+        connect();
+      }, 2000);
+    }
+
+    function pollLoop(version) {
+      if (version !== connectionVersion || !polling || !sessionId || cancelRequest) return;
+      requestJson(BASE + '/plugin/wait?sessionId=' + encodeURIComponent(sessionId), null, 30000)
         .then(function (body) {
-          if (!polling) return;
+          if (version !== connectionVersion || !polling) return;
           if (body && body.job) {
             var job = body.job;
+            reportProgress(job.requestId, 'received');
             parent.postMessage(
               {
                 pluginMessage:
@@ -267,49 +407,45 @@
               '*'
             );
           }
-          pollLoop();
+          pollLoop(version);
         })
         .catch(function (err) {
-          if (!polling) return;
-          setStatus(false, '连接中断：' + (err && err.message ? err.message : err));
-          polling = false;
-          sessionId = null;
+          retryConnection(err, version);
         });
     }
 
     function connect() {
+      if (connecting || polling) return;
+      autoReconnect = true;
+      resetConnection();
+      var version = connectionVersion;
+      connecting = true;
       setStatus(false, '连接中…');
-      fetch(BASE + '/health')
-        .then(function (res) {
-          if (!res.ok) throw new Error('health HTTP ' + res.status);
-          return res.json();
-        })
+      requestJson(BASE + '/health', null, 5000)
         .then(function () {
-          return fetch(BASE + '/plugin/connect', { method: 'POST' });
-        })
-        .then(function (res) {
-          return res.json();
+          if (version !== connectionVersion || !autoReconnect) return;
+          return requestJson(BASE + '/plugin/connect', { method: 'POST' }, 5000);
         })
         .then(function (body) {
+          if (version !== connectionVersion || !autoReconnect) return;
           if (!body || !body.ok || !body.sessionId) {
             throw new Error((body && body.error) || 'connect failed');
           }
           sessionId = body.sessionId;
+          connecting = false;
           polling = true;
           setStatus(true, '已连接');
-          pollLoop();
+          pollLoop(version);
         })
         .catch(function (err) {
-          setStatus(false, '连接失败：本机 3847 无服务');
-          showToast(String(err && err.message ? err.message : err));
-          if (!expanded) setExpanded(true);
+          retryConnection(err, version);
         });
     }
 
     function disconnect() {
-      polling = false;
       var sid = sessionId;
-      sessionId = null;
+      autoReconnect = false;
+      resetConnection();
       if (sid) {
         fetch(BASE + '/plugin/disconnect', {
           method: 'POST',
@@ -317,7 +453,7 @@
           body: JSON.stringify({ sessionId: sid }),
         }).catch(function () {});
       }
-      setStatus(false, '未连接');
+      setStatus(false, '已手动断开');
     }
 
     toggleBtn.onclick = function () {
@@ -364,23 +500,11 @@
       }
 
       if (msg.type === 'fetch-node-result' || msg.type === 'export-assets-result') {
-        fetch(BASE + '/plugin/result', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(msg),
-        }).catch(function () {});
+        reportResult(msg);
       }
     };
 
-    // Probe on open — toast only visible when expanded
-    fetch(BASE + '/health')
-      .then(function (r) { return r.json(); })
-      .then(function (b) {
-        showToast(b.ok ? '检测到 bridge，可点击连接' : 'bridge 异常');
-      })
-      .catch(function () {
-        showToast('未检测到 bridge（需先 npm run bridge / npm start）');
-      });
+    connect();
   </script>
 </body>
 </html>
