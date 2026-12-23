@@ -1,6 +1,7 @@
 // JsDesign → Cursor MCP exporter (runs in JsDesign host)
 
 var MAX_NODES = 2000;
+var CURRENT_PAGE_NODE_ID = '__current_page__';
 var MAX_NODES_PREVIEW = 400;
 var MAX_PREVIEW_AREA = 1280 * 720;
 
@@ -1541,7 +1542,13 @@ function runAssetJob(msg) {
   for (var j = 0; j < nodeIds.length; j++) {
     var wanted = safeString(nodeIds[j]);
     if (!wanted) continue;
-    var node = resolveNode(wanted);
+    var node;
+    try {
+      node = resolveNode(wanted);
+    } catch (err) {
+      skipped.push({ key: wanted, reason: (err && err.message) || String(err) });
+      continue;
+    }
     if (!node) {
       skipped.push({ key: wanted, reason: '当前文件中找不到该节点' });
       continue;
@@ -1792,6 +1799,11 @@ function normalizeNode(node, state) {
   }
 
   return enrich.then(function () {
+    if (state.maxDepth !== null && state.depth >= state.maxDepth) {
+      if ('children' in node) data.childrenOmitted = true;
+      return data;
+    }
+
     if (!('children' in node) || !node.children || node.children.length === 0) {
       return data;
     }
@@ -1805,6 +1817,8 @@ function normalizeNode(node, state) {
       light: state.light,
       // 父级已切图则子容器不再重复切，避免图标套图标
       skipSlice: state.skipSlice || !!sliceKind,
+      depth: state.depth + 1,
+      maxDepth: state.maxDepth,
     };
 
     var chain = Promise.resolve();
@@ -1820,7 +1834,7 @@ function normalizeNode(node, state) {
               if (normalized) data.children.push(normalized);
             });
           };
-          if (state.mode === 'mcp' || walked % (collectHost ? 12 : 30) === 0) {
+          if (state.mode !== 'mcp' && walked % (collectHost ? 12 : 30) === 0) {
             return yieldHost().then(step);
           }
           return step();
@@ -1835,10 +1849,207 @@ function normalizeNode(node, state) {
   });
   };
 
-  if (state.mode === 'mcp') {
+  if (state.mode === 'mcp' && (state.count + 1) % 30 === 0) {
     return yieldHost().then(work);
   }
   return work();
+}
+
+/** 直接求值，getter 抛错时返回兜底值（浅读专用，避免单个属性打断整页导出） */
+function tryGet(fn, fallback) {
+  try {
+    return fn();
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function nodeIdString(node) {
+  var id = safeProp(node, 'id');
+  return id === undefined || id === null ? '' : String(id);
+}
+
+function shallowCornerRadius(node) {
+  var cr = safeProp(node, 'cornerRadius');
+  if (!isMixed(cr) && typeof cr === 'number') return cr;
+  var tl = safeProp(node, 'topLeftRadius');
+  var tr = safeProp(node, 'topRightRadius');
+  var br = safeProp(node, 'bottomRightRadius');
+  var bl = safeProp(node, 'bottomLeftRadius');
+  if (
+    typeof tl === 'number' ||
+    typeof tr === 'number' ||
+    typeof br === 'number' ||
+    typeof bl === 'number'
+  ) {
+    return [
+      safeNumber(tl) || 0,
+      safeNumber(tr) || 0,
+      safeNumber(br) || 0,
+      safeNumber(bl) || 0,
+    ];
+  }
+  return undefined;
+}
+
+/**
+ * 只读取节点自身概览属性，绝不触碰 children / 后代。
+ * get_current_page 浅读一级子节点专用：任一 getter 抛错都降级为缺省，不打断整次导出。
+ * 不切图、不取图片字节、不逐节点 yieldHost。
+ */
+function shallowNodeOverview(node) {
+  var data = {
+    id: tryGet(function () {
+      return nodeIdString(node);
+    }, ''),
+    name: safeString(safeProp(node, 'name')) || 'Untitled',
+    type: safeString(safeProp(node, 'type')) || 'UNKNOWN',
+    box: {
+      x: safeNumber(safeProp(node, 'x')) || 0,
+      y: safeNumber(safeProp(node, 'y')) || 0,
+      w: safeNumber(safeProp(node, 'width')) || 0,
+      h: safeNumber(safeProp(node, 'height')) || 0,
+    },
+    children: [],
+  };
+  if ('children' in node) data.childrenOmitted = true;
+
+  var visible = safeProp(node, 'visible');
+  if (typeof visible === 'boolean') data.visible = visible;
+  var locked = safeProp(node, 'locked');
+  if (typeof locked === 'boolean' && locked) data.locked = true;
+
+  var rotation = safeProp(node, 'rotation');
+  if (!isMixed(rotation) && typeof rotation === 'number' && rotation !== 0) {
+    data.rotation = rotation;
+  }
+
+  var opacity = safeProp(node, 'opacity');
+  if (!isMixed(opacity) && typeof opacity === 'number') data.opacity = opacity;
+
+  var blendMode = safeProp(node, 'blendMode');
+  if (!isMixed(blendMode) && blendMode && blendMode !== 'PASS_THROUGH') {
+    data.blendMode = String(blendMode);
+  }
+
+  var constraints = tryGet(function () {
+    return extractConstraints(node);
+  });
+  if (constraints) data.constraints = constraints;
+
+  var layoutAlign = safeProp(node, 'layoutAlign');
+  if (!isMixed(layoutAlign) && layoutAlign && layoutAlign !== 'INHERIT') {
+    data.layoutAlign = String(layoutAlign);
+  }
+  var layoutGrow = safeProp(node, 'layoutGrow');
+  if (typeof layoutGrow === 'number' && layoutGrow !== 0) {
+    data.layoutGrow = layoutGrow;
+  }
+  var clipsContent = safeProp(node, 'clipsContent');
+  if (typeof clipsContent === 'boolean') data.clipsContent = clipsContent;
+
+  var layout = tryGet(function () {
+    return extractLayout(node);
+  });
+  if (layout) data.layout = layout;
+
+  var fills = tryGet(function () {
+    return extractFills(safeProp(node, 'fills'));
+  }, []);
+  if (fills && fills.length) data.fills = fills;
+
+  var strokes = tryGet(function () {
+    return extractStrokes(node);
+  });
+  if (strokes) data.strokes = strokes;
+
+  var dashPattern = tryGet(function () {
+    return extractDashPattern(node);
+  });
+  if (dashPattern) data.dashPattern = dashPattern;
+
+  var cornerRadius = tryGet(function () {
+    return shallowCornerRadius(node);
+  });
+  if (cornerRadius !== undefined) data.cornerRadius = cornerRadius;
+
+  var effects = tryGet(function () {
+    return extractEffects(safeProp(node, 'effects'));
+  });
+  if (effects) data.effects = effects;
+
+  var text = tryGet(function () {
+    return extractText(node, true);
+  });
+  if (text) data.text = text;
+
+  var image = tryGet(function () {
+    return extractImage(node, fills || []);
+  });
+  if (image) data.image = image;
+
+  var component = tryGet(function () {
+    return extractComponent(node, true);
+  });
+  if (component) data.component = component;
+
+  return data;
+}
+
+/** 读取当前页一级子节点；不读取任一一级节点的 children / 后代。
+ *  page.children 是必要数据：读取失败或返回非法直接抛出，由 handler 统一回传 ok:false；
+ *  数组项读取失败也直接抛出，不静默丢弃后伪装成 truncated:false 的成功页。 */
+function readFirstLevelChildren(page) {
+  var children = page.children; // 必要数据：读取失败不吞错
+  if (!children || typeof children.length !== 'number') {
+    throw new Error('无法读取即时设计当前页面一级子节点（children 缺失或无效）。');
+  }
+  var out = [];
+  for (var i = 0; i < children.length; i++) {
+    out.push(children[i]);
+  }
+  return out;
+}
+
+/** 页面根：最小字段，不假装页面有 width/height，box 缺省 0。
+ *  page.id 是必要数据：读取失败或缺失直接抛出，由 handler 统一回传 ok:false。 */
+function currentPageRoot(page) {
+  var rawId = page.id; // 必要数据：读取失败不吞错
+  if (rawId === undefined || rawId === null || String(rawId) === '') {
+    throw new Error('无法读取即时设计当前页面 id，请确认插件运行在已打开的设计文件中。');
+  }
+  return {
+    id: String(rawId),
+    name: safeString(safeProp(page, 'name')) || 'Untitled',
+    type: safeString(safeProp(page, 'type')) || 'PAGE',
+    box: { x: 0, y: 0, w: 0, h: 0 },
+    children: [],
+  };
+}
+
+/**
+ * get_current_page 专用浅读路径：只读当前页与一级子节点概览。
+ * 强制深度 1（即使 msg.meta 缺失），不调用 normalizeNode / 切图 / 取图片 / 逐节点定时器。
+ */
+function buildCurrentPagePayload(page, meta) {
+  meta = meta || {};
+  var root = currentPageRoot(page);
+  var children = readFirstLevelChildren(page);
+  for (var i = 0; i < children.length; i++) {
+    root.children.push(shallowNodeOverview(children[i]));
+  }
+  return toJsonSafe({
+    meta: {
+      pageName: safeString(safeProp(page, 'name')),
+      exportedAt: new Date().toISOString(),
+      truncated: false,
+      maxDepth: 1,
+      fileName: resolveFileName(meta),
+      assetsSkipped: true,
+    },
+    tokens: collectTokens(root),
+    root: root,
+  });
 }
 
 function collectTokens(root) {
@@ -1928,13 +2139,27 @@ function resolveNode(nodeId) {
   if (nodeId.indexOf(':') >= 0) candidates.push(nodeId.replace(/:/g, '-'));
   if (nodeId.indexOf('-') >= 0) candidates.push(nodeId.replace(/-/g, ':'));
 
+  var failures = [];
+  var firstError;
   for (var i = 0; i < candidates.length; i++) {
     try {
       var n = jsDesign.getNodeById(candidates[i]);
       if (n) return n;
     } catch (e) {
-      // try next
+      if (failures.length === 0) firstError = e;
+      failures.push(candidates[i] + ': ' + ((e && e.message) || String(e)));
     }
+  }
+  if (failures.length) {
+    var error = new Error(
+      '宿主节点查找失败 [HOST_NODE_LOOKUP_FAILED]（目标 id: ' +
+        nodeId +
+        '）：' +
+        failures.join('；')
+    );
+    error.code = 'HOST_NODE_LOOKUP_FAILED';
+    error.cause = firstError;
+    throw error;
   }
   return null;
 }
@@ -1968,6 +2193,10 @@ function buildPayloadFromNode(root, meta, options) {
   var collectHost = shouldCollectHostExport(mode);
   var light = mode !== 'full';
   resetAssetCaches();
+  var maxDepth =
+    meta && typeof meta.maxDepth === 'number'
+      ? Math.max(0, Math.floor(meta.maxDepth))
+      : null;
   var state = {
     count: 0,
     truncated: false,
@@ -1976,6 +2205,8 @@ function buildPayloadFromNode(root, meta, options) {
     skipSlice: !collectHost,
     collectAssets: collectHost,
     light: light,
+    depth: 0,
+    maxDepth: maxDepth,
   };
   return normalizeNode(root, state).then(function (node) {
     if (!node) return null;
@@ -1985,6 +2216,7 @@ function buildPayloadFromNode(root, meta, options) {
         pageName: jsDesign.currentPage.name,
         exportedAt: new Date().toISOString(),
         truncated: state.truncated,
+        maxDepth: maxDepth === null ? undefined : maxDepth,
         fileName: resolveFileName(meta),
       },
       tokens: collectTokens(node),
@@ -2127,22 +2359,31 @@ jsDesign.ui.onmessage = function (msg) {
   var nodeId = msg.nodeId;
   var meta = msg.meta || {};
 
-  var root = resolveNode(nodeId);
-  if (!root) {
-    jsDesign.ui.postMessage({
-      type: 'fetch-node-result',
-      requestId: requestId,
-      ok: false,
-      error:
-        '找不到节点 ' +
-        nodeId +
-        '。请确认链接来自当前打开的文件，且 linkelement 有效。',
-    });
-    return;
-  }
-
   mcpExporting = true;
-  buildPayloadFromNode(root, meta, { mode: 'mcp' })
+
+  // 同步入口包进 Promise：任何同步抛出的 getter 也会走 ok:false 兜底并复位 mcpExporting。
+  // get_current_page 走独立浅读路径（buildCurrentPagePayload），不依赖 setTimeout/yieldHost。
+  Promise.resolve()
+    .then(function () {
+      if (nodeId === CURRENT_PAGE_NODE_ID) {
+        var page = jsDesign.currentPage;
+        if (!page) {
+          throw new Error(
+            '无法读取即时设计当前页面。请确认插件运行在已打开的设计文件中。'
+          );
+        }
+        return buildCurrentPagePayload(page, meta);
+      }
+      var root = resolveNode(nodeId);
+      if (!root) {
+        throw new Error(
+          '找不到节点 ' +
+            nodeId +
+            '。请确认链接来自当前打开的文件，且 linkelement 有效。'
+        );
+      }
+      return buildPayloadFromNode(root, meta, { mode: 'mcp' });
+    })
     .then(function (payload) {
       mcpExporting = false;
       if (!payload) {
